@@ -25,6 +25,11 @@ mkdir -p "$APP_DIR/Contents/Resources"
 # Copy executable
 cp "$BUILD_DIR/IntentionOS" "$APP_DIR/Contents/MacOS/"
 
+# Copy default CLAUDE.md resource
+if [ -f "Resources/default-CLAUDE.md" ]; then
+    cp "Resources/default-CLAUDE.md" "$APP_DIR/Contents/Resources/"
+fi
+
 # Create Info.plist
 cat > "$APP_DIR/Contents/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
