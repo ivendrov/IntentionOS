@@ -1,194 +1,116 @@
-# Intention OS
+# IntentionOS — Conversational Focus System
 
-A macOS application that inverts the typical productivity tool paradigm. Rather than monitoring behavior and reporting (shame-based), it requires you to declare an intention upfront and creates friction around deviation.
+A macOS app that replaces traditional app-blocking with a persistent Claude conversation. When you open your laptop, Claude meets you in a full-screen terminal and helps you connect with what you actually want to do — drawing on Core Transformation, IFS, CBT, and picoeconomics as appropriate.
 
-## How It Works
+## Architecture
 
-1. **Set an Intention** - When you open your laptop or wake from sleep, a full-screen prompt asks: "What is your intention?"
-2. **Choose a Duration** - Set a timer (15, 25, 45, 60, 90 minutes, or unlimited)
-3. **Select Allowed Apps/Bundles** - Choose which apps and URL patterns are allowed for this intention
-4. **Focus** - Apps not aligned with your intention trigger a "break-glass" screen requiring you to type "I am choosing distraction" to proceed
-5. **Repeat** - When the timer ends, set a new intention
+IntentionOS is a **thin Swift shell** around a Claude Code CLI session. The Swift app handles:
 
-## Requirements
+- **Window management** — full-screen terminal overlay on wake/unlock, blue border during active sessions
+- **Event tracking** — monitors app focus (Accessibility API) and URLs (Chrome extension)
+- **Event injection** — feeds usage data into the Claude conversation at two tiers (immediate alerts + 60-second digests)
 
-- macOS 12.0 (Monterey) or later
-- Swift 5.6+
+All intelligence — what to say, when to intervene, how to adapt — lives in Claude's prompt (`~/.intention-os/CLAUDE.md`) and memory.
+
+## Components
+
+```
+Sources/
+├── App/
+│   └── IntentionOSApp.swift         — AppDelegate, state machine, coordinator
+├── PTY/
+│   ├── PTYManager.swift             — Spawns/manages claude CLI process
+│   └── SignalParser.swift           — Detects /arrive and /engage signals
+├── Events/
+│   ├── EventLogger.swift            — Writes events to ~/.intention-os/events.log
+│   ├── EventInjector.swift          — Two-tier injection (immediate + digest)
+│   ├── WatchListManager.swift       — Reads watch.txt for Tier 1 triggers
+│   └── SummaryManager.swift         — Maintains daily summary in summary.md
+├── Views/
+│   ├── TerminalWindowController.swift — Full-screen PTY terminal overlay
+│   ├── TerminalView.swift           — NSView for rendering PTY output + keyboard
+│   ├── BorderWindowController.swift — 1px dark blue border (click-through)
+│   └── BreakGlassView.swift         — "I'm here" fallback when Claude is down
+├── Services/
+│   ├── AccessibilityMonitor.swift   — Tracks focused app via NSWorkspace
+│   └── LocalHTTPServer.swift        — Receives URL reports from Chrome extension
+└── Config/
+    └── Paths.swift                  — Central path constants (~/.intention-os/)
+
+ChromeExtension/
+├── manifest.json
+└── background.js                    — Reports tab switches + navigation to localhost:9999
+```
+
+## Data Files
+
+All stored in `~/.intention-os/`:
+
+| File | Maintained by | Purpose |
+|------|--------------|---------|
+| `CLAUDE.md` | User + Claude | Claude's persona and system prompt. **This is the product.** |
+| `events.log` | Swift app | Raw timestamped events (app focus, URL changes, wake, idle) |
+| `summary.md` | Swift app | Daily/weekly usage summary for Claude's context |
+| `watch.txt` | Claude | URLs/app IDs that trigger immediate event injection |
+
+## State Machine
+
+```
+OVERLAY (full-screen terminal) ──/arrive──▶ DESKTOP (blue border, Claude watching)
+       ▲                                           │
+       │                                           │
+       └─────── /engage or wake/unlock ────────────┘
+
+Special: BREAK-GLASS (Claude unavailable → type "I'm here")
+```
+
+## Event Injection
+
+**Tier 1 — Immediate** (< 1 second):
+- Wake/unlock events
+- URL/app matches in `watch.txt`
+- First app switch after 20+ minutes of focus
+
+**Tier 2 — Ambient digest** (every 60 seconds):
+- One-line summary: `[60s: VSCode(45s) Chrome(12s) | switches: 2]`
+
+Claude controls the watch list by editing `watch.txt` directly.
 
 ## Building
 
-### Quick Build
-
 ```bash
-# Clone and enter directory
 cd IntentionOS
-
-# Build the app bundle
-./build-app.sh
+bash build-app.sh      # Build .app bundle
+bash update-app.sh     # Build, install to /Applications, reset permissions
 ```
 
-### Manual Build
+Requires: Xcode Command Line Tools, macOS 12+
 
-```bash
-# Build release version
-swift build -c release
+## Chrome Extension
 
-# The executable is at .build/release/IntentionOS
-```
+Load unpacked from `IntentionOS/ChromeExtension/` in `chrome://extensions/` (Developer mode). The extension only POSTs URL changes to localhost:9999. All logic lives in the Swift app.
 
-## Installation
+## Customizing Claude's Behavior
 
-1. **Copy to Applications:**
-   ```bash
-   cp -r "build/Intention OS.app" /Applications/
-   ```
+Edit `~/.intention-os/CLAUDE.md`. This file defines Claude's personality, therapeutic approach, and behavioral rules. Claude can also suggest changes to it during conversations.
 
-2. **Delete any existing database** (to get the latest default bundles):
-   ```bash
-   rm -f ~/Library/Application\ Support/IntentionOS/intention.db
-   ```
+Key sections:
+- **Toolkit** — Which therapeutic frameworks Claude uses (CT, IFS, CBT, picoeconomics)
+- **Behaviors** — When Claude lets you through quickly vs. engages deeper
+- **Signal commands** — `/arrive` (dissolve overlay) and `/engage` (re-show overlay)
 
-3. **Open the app:**
-   ```bash
-   open "/Applications/Intention OS.app"
-   ```
+## Design Decisions
 
-4. **Grant Accessibility Permission:**
-   - The app will prompt you to grant accessibility access
-   - Go to **System Preferences > Privacy & Security > Accessibility**
-   - Enable **Intention OS**
+1. **Claude Code CLI (not API)** — We run `claude` as a visible terminal session, not via API. This gives us tool use, memory, MCP support, and session persistence for free.
 
-## Start at Login
+2. **No programmatic blocking** — Claude is the only intervention. No rule engine, no app filtering. If you want to open Twitter, Claude might talk to you about it, but nothing stops you.
 
-To have Intention OS start automatically when you log in:
+3. **Flat files over database** — Events, summaries, and config are plain text files. Claude can read and write them with standard tools. No SQLite, no schema migrations.
 
-**Option 1: Via System Preferences**
-- Go to **System Preferences > Users & Groups > Login Items**
-- Click the `+` button
-- Select **Intention OS** from Applications
+4. **Two-tier event injection** — Immediate injection for watched items (sub-second Claude awareness) + periodic digest for everything else. Claude controls the watch list.
 
-**Option 2: Via Terminal**
-```bash
-osascript -e 'tell application "System Events" to make login item at end with properties {path:"/Applications/Intention OS.app", hidden:false}'
-```
+5. **Terminal aesthetic** — The overlay is a raw terminal, not a styled UI. This matches the "it's just a conversation" philosophy.
 
-## Usage
+6. **Compassion over coercion** — The system never guilt-trips, never tracks productivity, never says "you should be working." It helps you understand what you want through patient attention.
 
-### Setting an Intention
-
-1. Type your intention (e.g., "Write design document", "Debug login issue")
-2. Select a duration
-3. Expand "Apps & Sites" to select:
-   - **Bundles** - Pre-configured groups of apps/URLs (e.g., "Admin" allows everything)
-   - **Additional Apps** - Specific apps to allow
-   - **URL Patterns** - Specific URL patterns to allow (e.g., `github.com/*`)
-4. Toggle "Allow LLM-approved apps/sites" for strict mode (only explicit list allowed)
-5. Click **Begin**
-
-### Default Bundles
-
-- **Admin** - Allows ALL apps and ALL URLs (for system administration, debugging, etc.)
-
-### Break-Glass
-
-When you try to access an app not aligned with your intention:
-- A full-screen prompt appears
-- Type "I am choosing distraction" to proceed
-- Optionally check "Remember" to allow this app for similar intentions in the future
-- Click "Go Back" to return to your last allowed app
-
-### Floating Timer
-
-A small floating window in the top-right corner shows your current intention and remaining time. It's always visible and can be dragged to reposition.
-
-### Emergency Exit
-
-If you get stuck, **hold the Escape key for 5 seconds** to force quit the app.
-
-## Configuration
-
-Configuration files are stored in `~/Library/Application Support/IntentionOS/`:
-
-- `config.yaml` - Core settings (timing, break-glass phrase, etc.)
-- `rules.yaml` - Always-allowed/blocked apps and URLs
-- `intention.db` - SQLite database with intentions, bundles, and history
-
-### Example config.yaml
-
-```yaml
-default_duration_minutes: 25
-warning_before_end_minutes: 5
-unlimited_checkin_minutes: 30
-break_glass_phrase: "I am choosing distraction"
-reassert_focus_delay_ms: 100
-```
-
-### Example rules.yaml
-
-```yaml
-always_allowed:
-  apps:
-    - com.apple.finder
-    - com.apple.Safari
-  urls:
-    - "*.google.com/search*"
-
-always_blocked:
-  apps: []
-  urls:
-    - "*.reddit.com/*"
-    - "twitter.com/*"
-```
-
-## Chrome Extension (Phase 2)
-
-A Chrome extension for URL filtering is planned. The app runs a local HTTP server on port 9999 for extension communication.
-
-## Development
-
-### Debug Build
-
-```bash
-swift build
-.build/debug/IntentionOS
-```
-
-### Update Script (for development)
-
-After making changes, use the update script to rebuild, reinstall, and reset permissions:
-
-```bash
-./update-app.sh
-```
-
-This script:
-1. Kills any running instance
-2. Rebuilds the app
-3. Resets accessibility permissions
-4. Installs to /Applications
-5. Opens the app and System Preferences for re-granting accessibility
-
-### Run Tests
-
-```bash
-swift test
-```
-
-## Troubleshooting
-
-### Accessibility permission not working
-1. Remove the app from the Accessibility list
-2. Delete the app from /Applications
-3. Rebuild with `./build-app.sh`
-4. Copy fresh to /Applications
-5. Re-grant permission
-
-### Database issues
-Delete the database to reset:
-```bash
-rm ~/Library/Application\ Support/IntentionOS/intention.db
-```
-
-## License
-
-MIT
+7. **CLAUDE.md is the product** — The Swift app is plumbing. The real value is in the prompt that defines Claude's persona, which evolves over time through use.
