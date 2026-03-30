@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "IntentionOS URL Reporter",
+  "version": "1.0",
+  "description": "Reports tab URL changes to IntentionOS",
+  "permissions": ["tabs"],
+  "host_permissions": ["http://localhost:9999/*"],
+  "background": {
+    "service_worker": "background.js"
+  }
+}
