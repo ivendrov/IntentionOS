@@ -3,14 +3,13 @@ import AppKit
 import ApplicationServices
 
 @main
-class AppDelegate: NSObject, NSApplicationDelegate, PTYManagerDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate {
 
     static var shared: AppDelegate?
 
     // Core components
-    let ptyManager = PTYManager()
     let eventLogger = EventLogger()
-    let signalParser = SignalParser()
+    // Signal detection is handled by SignalDetectingTerminalView
     var eventInjector: EventInjector!
     let watchListManager = WatchListManager()
     let summaryManager = SummaryManager()
@@ -49,7 +48,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, PTYManagerDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppDelegate.shared = self
 
-        NSApp.setActivationPolicy(.accessory)
+        NSApp.setActivationPolicy(.regular)
 
         Paths.ensureDirectoryExists()
 
@@ -81,7 +80,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, PTYManagerDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        ptyManager.terminate()
+        terminalWindowController?.swiftTermView.process?.terminate()
         digestTimer?.invalidate()
         summaryTimer?.invalidate()
         LocalHTTPServer.shared.stop()
@@ -171,10 +170,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, PTYManagerDelegate {
         if state != .overlay {
             showOverlay()
         }
-
-        if !ptyManager.isRunning {
-            startClaude()
-        }
     }
 
     private func handleScreenChange() {
@@ -192,47 +187,32 @@ class AppDelegate: NSObject, NSApplicationDelegate, PTYManagerDelegate {
     }
 
     private func injectIntoPTY(_ text: String) {
-        guard ptyManager.isRunning, state == .desktop else { return }
-        ptyManager.write(text)
+        guard state != .breakGlass else { return }
+        terminalWindowController?.sendToProcess(text)
     }
 
     // MARK: - Claude Management
 
     private func startClaude() {
-        ptyManager.delegate = self
-        let success = ptyManager.spawn()
+        guard let controller = terminalWindowController else { return }
 
-        if !success {
-            showBreakGlass()
-        }
-    }
-
-    // MARK: - PTYManagerDelegate
-
-    func ptyManager(_ manager: PTYManager, didReceiveOutput data: Data) {
-        guard let text = String(data: data, encoding: .utf8) else { return }
-
-        let signals = signalParser.parse(text)
-        for signal in signals {
-            switch signal {
-            case .arrive:
-                transitionToDesktop()
-            case .engage:
-                showOverlay()
+        controller.onProcessExit = { [weak self] exitCode in
+            print("Claude process exited with status \(exitCode)")
+            if self?.state == .overlay {
+                self?.showBreakGlass()
             }
         }
 
-        let cleaned = signalParser.stripSignals(from: text)
-        if !cleaned.isEmpty {
-            terminalWindowController?.terminalView.appendOutput(cleaned)
+        controller.onSignal = { [weak self] signal in
+            switch signal {
+            case .arrive:
+                self?.transitionToDesktop()
+            case .engage:
+                self?.showOverlay()
+            }
         }
-    }
 
-    func ptyManagerDidExit(_ manager: PTYManager, status: Int32) {
-        print("Claude process exited with status \(status)")
-        if state == .overlay {
-            showBreakGlass()
-        }
+        controller.startClaude()
     }
 
     // MARK: - State Transitions
@@ -244,28 +224,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, PTYManagerDelegate {
 
         if terminalWindowController == nil, let screen = NSScreen.main {
             terminalWindowController = TerminalWindowController(screen: screen)
-            terminalWindowController?.terminalView.onKeyInput = { [weak self] input in
-                self?.ptyManager.write(input)
-            }
         }
 
         terminalWindowController?.window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-
-        secondaryOverlays.forEach { $0.close() }
-        secondaryOverlays = []
-        for screen in NSScreen.screens where screen != NSScreen.main {
-            let overlay = SecondaryOverlayController(screen: screen)
-            secondaryOverlays.append(overlay)
-        }
     }
 
     private func transitionToDesktop() {
         state = .desktop
 
         terminalWindowController?.window?.orderOut(nil)
-        secondaryOverlays.forEach { $0.close() }
-        secondaryOverlays = []
 
         showBorder()
     }
@@ -285,7 +253,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, PTYManagerDelegate {
         state = .breakGlass
 
         terminalWindowController?.window?.orderOut(nil)
-        secondaryOverlays.forEach { $0.close() }
         borderControllers.forEach { $0.hide() }
 
         if let screen = NSScreen.main {
