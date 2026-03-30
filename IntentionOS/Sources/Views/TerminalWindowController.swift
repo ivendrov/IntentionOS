@@ -74,13 +74,13 @@ class TerminalWindowController: NSWindowController, LocalProcessTerminalViewDele
         claudeWorkingDirectory = workingDirectory
         triedContinue = true
         claudeIsReady = false
-        launchClaude(args: ["--continue", "--dangerously-skip-permissions", "--add-dir", Paths.intentionOSDir.path])
+        launchClaude(args: ["--continue", "--dangerously-skip-permissions", "--add-dir", Paths.intentionOSDir.path, "--append-system-prompt-file", Paths.claudeMD.path])
     }
 
     /// Start fresh (no --continue) and inject a first-time greeting prompt.
     private func startClaudeFresh() {
         claudeIsReady = false
-        launchClaude(args: ["--dangerously-skip-permissions", "--add-dir", Paths.intentionOSDir.path])
+        launchClaude(args: ["--dangerously-skip-permissions", "--add-dir", Paths.intentionOSDir.path, "--append-system-prompt-file", Paths.claudeMD.path])
 
         // Wait for Claude to be ready, then inject a greeting prompt
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
