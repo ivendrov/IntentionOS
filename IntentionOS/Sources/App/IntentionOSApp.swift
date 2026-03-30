@@ -226,14 +226,29 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             terminalWindowController = TerminalWindowController(screen: screen)
         }
 
-        terminalWindowController?.window?.makeKeyAndOrderFront(nil)
+        if let window = terminalWindowController?.window {
+            window.alphaValue = 0
+            window.makeKeyAndOrderFront(nil)
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.3
+                window.animator().alphaValue = 1
+            }
+        }
         NSApp.activate(ignoringOtherApps: true)
     }
 
     private func transitionToDesktop() {
         state = .desktop
 
-        terminalWindowController?.window?.orderOut(nil)
+        if let window = terminalWindowController?.window {
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = 0.3
+                window.animator().alphaValue = 0
+            }, completionHandler: {
+                window.orderOut(nil)
+                window.alphaValue = 1  // Reset for next show
+            })
+        }
 
         showBorder()
     }
