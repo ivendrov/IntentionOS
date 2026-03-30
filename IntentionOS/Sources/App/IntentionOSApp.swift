@@ -70,6 +70,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         showWindow()
         startClaude()
+
+        // On initial app launch (login), assert focus once after other apps restore
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+            self?.bringWindowToFront()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -187,7 +192,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             injectIntoPTY(immediate)
         }
 
-        bringWindowToFront()
+        // Don't bring window to front — let Claude decide whether to /engage
+        // User might just be coming back from the bathroom
     }
 
     private func handleScreenChange() {
@@ -248,7 +254,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func bringWindowToFront() {
-        terminalWindowController?.window?.makeKeyAndOrderFront(nil)
+        guard let window = terminalWindowController?.window else { return }
+        window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+
+        // Enter native full-screen for friction
+        if !window.styleMask.contains(.fullScreen) {
+            window.toggleFullScreen(nil)
+        }
     }
 }

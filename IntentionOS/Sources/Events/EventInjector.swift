@@ -64,9 +64,17 @@ class EventInjector {
         }
     }
 
-    /// Produce a 60-second digest from buffered events. Returns nil if nothing to report.
+    /// Produce a 60-second digest from buffered events. Returns nil if nothing meaningful to report.
     func produceDigest() -> String? {
         guard !buffer.isEmpty else { return nil }
+
+        // Skip if nothing interesting happened (single app, no URL changes)
+        let hasURLChange = buffer.contains { if case .urlChange = $0.event { return true }; return false }
+        let appSwitches = buffer.filter { if case .appFocus = $0.event { return true }; return false }.count
+        if !hasURLChange && appSwitches <= 1 {
+            buffer.removeAll()
+            return nil
+        }
 
         var appTimes: [(String, TimeInterval)] = []
         var switchCount = 0
@@ -104,6 +112,6 @@ class EventInjector {
     }
 
     private func formatImmediate(_ message: String) -> String {
-        "[system: \(message)]\n"
+        "[system: \(message) — note: user is in another app and can't see this window. Run `curl -s localhost:9999/engage` to bring it forward if you'd like to talk to them.]\n"
     }
 }
