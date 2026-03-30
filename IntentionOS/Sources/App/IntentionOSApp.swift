@@ -9,7 +9,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     // Core components
     let eventLogger = EventLogger()
-    // Signal detection is handled by SignalDetectingTerminalView
     var eventInjector: EventInjector!
     let watchListManager = WatchListManager()
     let summaryManager = SummaryManager()
@@ -37,6 +36,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppDelegate.shared = self
 
+        setupMainMenu()
+
         NSApp.setActivationPolicy(.regular)
 
         Paths.ensureDirectoryExists()
@@ -45,6 +46,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         LocalHTTPServer.shared.onURLReport = { [weak self] url, title, event in
             self?.handleURLReport(url: url, title: title, event: event)
+        }
+        LocalHTTPServer.shared.onEngage = { [weak self] in
+            self?.bringWindowToFront()
         }
         LocalHTTPServer.shared.start()
 
@@ -77,6 +81,30 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if let obs = wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(obs) }
         if let obs = unlockObserver { DistributedNotificationCenter.default().removeObserver(obs) }
         if let obs = screenChangeObserver { NotificationCenter.default.removeObserver(obs) }
+    }
+
+    // MARK: - Menu
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        // App menu
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "Quit IntentionOS", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        // Edit menu (enables Cmd+C, Cmd+V, Cmd+A)
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        NSApp.mainMenu = mainMenu
     }
 
     // MARK: - Accessibility
@@ -136,6 +164,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func handleAppFocus(bundleId: String, appName: String) {
         eventLogger.logAppFocus(bundleId: bundleId, appName: appName)
 
+        // User switched away from our window — flush any queued events
+        flushPendingInjections()
+
         if let immediate = eventInjector.processEvent(.appFocus(bundleId: bundleId, appName: appName)) {
             injectIntoPTY(immediate)
         }
@@ -169,8 +200,29 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private var windowIsFocused: Bool {
+        NSApp.isActive && terminalWindowController?.window?.isKeyWindow == true
+    }
+
     private func injectIntoPTY(_ text: String) {
-        terminalWindowController?.sendToProcess(text)
+        // Don't inject while user is actively typing in the terminal
+        guard !windowIsFocused else {
+            // Queue it for when they tab away
+            pendingInjections.append(text)
+            return
+        }
+        // Submit as a message (append Enter)
+        terminalWindowController?.sendToProcess(text + "\r")
+    }
+
+    private var pendingInjections: [String] = []
+
+    /// Called when our app loses focus — flush any pending injections
+    private func flushPendingInjections() {
+        guard !pendingInjections.isEmpty else { return }
+        let combined = pendingInjections.joined()
+        pendingInjections.removeAll()
+        terminalWindowController?.sendToProcess(combined + "\r")
     }
 
     // MARK: - Claude Management
@@ -180,15 +232,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         controller.onProcessExit = { exitCode in
             print("Claude process exited with status \(exitCode)")
-        }
-
-        controller.onSignal = { [weak self] signal in
-            switch signal {
-            case .engage:
-                self?.bringWindowToFront()
-            case .arrive:
-                break // No longer used
-            }
         }
 
         controller.startClaude()

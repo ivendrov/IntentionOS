@@ -11,6 +11,7 @@ class LocalHTTPServer {
     private let queue = DispatchQueue(label: "com.intention-os.http-server")
 
     var onURLReport: ((String, String, String) -> Void)? // (url, title, event)
+    var onEngage: (() -> Void)?
 
     private init() {}
 
@@ -78,6 +79,11 @@ class LocalHTTPServer {
         switch (method, path) {
         case ("POST", "/report-url"):
             handleReportURL(request: request, connection: connection)
+        case ("GET", "/engage"):
+            DispatchQueue.main.async { [weak self] in
+                self?.onEngage?()
+            }
+            sendResponse(connection: connection, status: 200, body: "{\"ok\":true}")
         case ("GET", "/status"):
             sendResponse(connection: connection, status: 200, body: "{\"status\":\"ok\"}")
         case ("OPTIONS", _):

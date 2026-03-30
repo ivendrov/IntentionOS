@@ -9,12 +9,8 @@ class KeyableWindow: NSWindow {
 
 class TerminalWindowController: NSWindowController, LocalProcessTerminalViewDelegate {
 
-    let swiftTermView: SignalDetectingTerminalView
+    let swiftTermView: LocalProcessTerminalView
     var onProcessExit: ((Int32) -> Void)?
-    var onSignal: ((Signal) -> Void)? {
-        get { swiftTermView.onSignal }
-        set { swiftTermView.onSignal = newValue }
-    }
 
     convenience init(screen: NSScreen) {
         let window = KeyableWindow(
@@ -50,7 +46,7 @@ class TerminalWindowController: NSWindowController, LocalProcessTerminalViewDele
     }
 
     override init(window: NSWindow?) {
-        swiftTermView = SignalDetectingTerminalView(frame: window?.frame ?? .zero)
+        swiftTermView = LocalProcessTerminalView(frame: window?.frame ?? .zero)
         super.init(window: window)
 
         // Configure appearance
