@@ -1,19 +1,21 @@
-// swift-tools-version:5.6
+// swift-tools-version:5.7
 import PackageDescription
 
 let package = Package(
     name: "IntentionOS",
     platforms: [
-        .macOS(.v12)
+        .macOS(.v13)
     ],
     products: [
         .executable(name: "IntentionOS", targets: ["IntentionOS"])
     ],
-    dependencies: [],
+    dependencies: [
+        .package(url: "https://github.com/migueldeicaza/SwiftTerm.git", from: "1.2.0")
+    ],
     targets: [
         .executableTarget(
             name: "IntentionOS",
-            dependencies: [],
+            dependencies: ["SwiftTerm"],
             path: "Sources"
         )
     ]

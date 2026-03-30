@@ -17,22 +17,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     // Window controllers
     var terminalWindowController: TerminalWindowController?
-    var secondaryOverlays: [SecondaryOverlayController] = []
-    var borderControllers: [BorderWindowController] = []
-    var breakGlassController: BreakGlassWindowController?
 
     // System observers
     var wakeObserver: NSObjectProtocol?
     var unlockObserver: NSObjectProtocol?
     var screenChangeObserver: NSObjectProtocol?
-
-    // State
-    enum AppState {
-        case overlay
-        case desktop
-        case breakGlass
-    }
-    var state: AppState = .overlay
 
     // Timers
     var digestTimer: Timer?
@@ -75,7 +64,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             requestAccessibilityPermission()
         }
 
-        showOverlay()
+        showWindow()
         startClaude()
     }
 
@@ -167,17 +156,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             injectIntoPTY(immediate)
         }
 
-        if state != .overlay {
-            showOverlay()
-        }
+        bringWindowToFront()
     }
 
     private func handleScreenChange() {
-        if state == .overlay {
-            showOverlay()
-        } else if state == .desktop {
-            showBorder()
-        }
+        // Nothing to do — window is a normal window, macOS handles screen changes
     }
 
     private func injectDigest() {
@@ -187,7 +170,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func injectIntoPTY(_ text: String) {
-        guard state != .breakGlass else { return }
         terminalWindowController?.sendToProcess(text)
     }
 
@@ -196,86 +178,34 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func startClaude() {
         guard let controller = terminalWindowController else { return }
 
-        controller.onProcessExit = { [weak self] exitCode in
+        controller.onProcessExit = { exitCode in
             print("Claude process exited with status \(exitCode)")
-            if self?.state == .overlay {
-                self?.showBreakGlass()
-            }
         }
 
         controller.onSignal = { [weak self] signal in
             switch signal {
-            case .arrive:
-                self?.transitionToDesktop()
             case .engage:
-                self?.showOverlay()
+                self?.bringWindowToFront()
+            case .arrive:
+                break // No longer used
             }
         }
 
         controller.startClaude()
     }
 
-    // MARK: - State Transitions
+    // MARK: - Window Management
 
-    private func showOverlay() {
-        state = .overlay
-
-        borderControllers.forEach { $0.hide() }
-
+    private func showWindow() {
         if terminalWindowController == nil, let screen = NSScreen.main {
             terminalWindowController = TerminalWindowController(screen: screen)
         }
 
-        if let window = terminalWindowController?.window {
-            window.alphaValue = 0
-            window.makeKeyAndOrderFront(nil)
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.3
-                window.animator().alphaValue = 1
-            }
-        }
+        bringWindowToFront()
+    }
+
+    private func bringWindowToFront() {
+        terminalWindowController?.window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-    }
-
-    private func transitionToDesktop() {
-        state = .desktop
-
-        if let window = terminalWindowController?.window {
-            NSAnimationContext.runAnimationGroup({ context in
-                context.duration = 0.3
-                window.animator().alphaValue = 0
-            }, completionHandler: {
-                window.orderOut(nil)
-                window.alphaValue = 1  // Reset for next show
-            })
-        }
-
-        showBorder()
-    }
-
-    private func showBorder() {
-        borderControllers.forEach { $0.hide() }
-        borderControllers = []
-
-        for screen in NSScreen.screens {
-            let controller = BorderWindowController(screen: screen)
-            controller.show()
-            borderControllers.append(controller)
-        }
-    }
-
-    private func showBreakGlass() {
-        state = .breakGlass
-
-        terminalWindowController?.window?.orderOut(nil)
-        borderControllers.forEach { $0.hide() }
-
-        if let screen = NSScreen.main {
-            breakGlassController = BreakGlassWindowController(screen: screen, onDismiss: { [weak self] in
-                self?.breakGlassController?.close()
-                self?.breakGlassController = nil
-                self?.state = .desktop
-            })
-        }
     }
 }

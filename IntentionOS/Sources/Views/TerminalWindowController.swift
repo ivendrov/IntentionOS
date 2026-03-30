@@ -152,10 +152,3 @@ class TerminalWindowController: NSWindowController, LocalProcessTerminalViewDele
         return "claude"
     }
 }
-
-/// Placeholder for secondary monitors — currently unused since overlay is non-blocking.
-class SecondaryOverlayController: NSWindowController {
-    convenience init(screen: NSScreen) {
-        self.init(window: nil)
-    }
-}
