@@ -2,10 +2,42 @@ import SwiftUI
 import AppKit
 import ApplicationServices
 
-// Use traditional AppDelegate as @main instead of SwiftUI App
-// This fixes issues with NSStatusItem not appearing
 @main
-class AppDelegate: NSObject, NSApplicationDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate, PTYManagerDelegate {
+
+    static var shared: AppDelegate?
+
+    // Core components
+    let ptyManager = PTYManager()
+    let eventLogger = EventLogger()
+    let signalParser = SignalParser()
+    var eventInjector: EventInjector!
+    let watchListManager = WatchListManager()
+    let summaryManager = SummaryManager()
+    var accessibilityMonitor: AccessibilityMonitor?
+
+    // Window controllers
+    var terminalWindowController: TerminalWindowController?
+    var secondaryOverlays: [SecondaryOverlayController] = []
+    var borderControllers: [BorderWindowController] = []
+    var breakGlassController: BreakGlassWindowController?
+
+    // System observers
+    var wakeObserver: NSObjectProtocol?
+    var unlockObserver: NSObjectProtocol?
+    var screenChangeObserver: NSObjectProtocol?
+
+    // State
+    enum AppState {
+        case overlay
+        case desktop
+        case breakGlass
+    }
+    var state: AppState = .overlay
+
+    // Timers
+    var digestTimer: Timer?
+    var summaryTimer: Timer?
 
     static func main() {
         let app = NSApplication.shared
@@ -14,113 +46,69 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         app.run()
     }
 
-    // Shared instance for easy access
-    static var shared: AppDelegate?
-
-    var intentionWindowControllers: [IntentionWindowController] = []
-    var breakGlassWindowControllers: [BreakGlassWindowController] = []
-    var setupWindowController: SetupWindowController?
-    var accessibilityMonitor: AccessibilityMonitor?
-    var wakeObserver: NSObjectProtocol?
-    var loginObserver: NSObjectProtocol?
-    var screenChangeObserver: NSObjectProtocol?
-
-    // Track last allowed app for "Go Back" functionality
-    var lastAllowedAppBundleId: String?
-
-    // Floating timer window
-    var floatingTimerController: FloatingTimerWindowController?
-
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Store shared reference
         AppDelegate.shared = self
 
-        // Show dock icon during setup
-        NSApp.setActivationPolicy(.regular)
+        NSApp.setActivationPolicy(.accessory)
 
-        // Load configuration
-        ConfigManager.shared.loadConfig()
+        Paths.ensureDirectoryExists()
 
-        // Initialize database
-        DatabaseManager.shared.initialize()
+        eventInjector = EventInjector(watchListManager: watchListManager)
 
-        // Start HTTP server for Chrome extension
+        LocalHTTPServer.shared.onURLReport = { [weak self] url, title, event in
+            self?.handleURLReport(url: url, title: title, event: event)
+        }
         LocalHTTPServer.shared.start()
 
-        // Check accessibility before proceeding
-        if hasAccessibilityPermission() {
-            setupCompleted()
-        } else {
-            showSetupWindow()
+        setupSystemObservers()
+
+        digestTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            self?.injectDigest()
         }
+
+        summaryTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
+            self?.summaryManager.updateSummary()
+        }
+
+        if hasAccessibilityPermission() {
+            setupAccessibilityMonitor()
+        } else {
+            requestAccessibilityPermission()
+        }
+
+        showOverlay()
+        startClaude()
     }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        ptyManager.terminate()
+        digestTimer?.invalidate()
+        summaryTimer?.invalidate()
+        LocalHTTPServer.shared.stop()
+
+        if let obs = wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(obs) }
+        if let obs = unlockObserver { DistributedNotificationCenter.default().removeObserver(obs) }
+        if let obs = screenChangeObserver { NotificationCenter.default.removeObserver(obs) }
+    }
+
+    // MARK: - Accessibility
 
     private func hasAccessibilityPermission() -> Bool {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: false]
         return AXIsProcessTrustedWithOptions(options as CFDictionary)
     }
 
-    private func showSetupWindow() {
-        setupWindowController = SetupWindowController()
-        setupWindowController?.showWindow(nil)
-        NSApp.activate(ignoringOtherApps: true)
-    }
+    private func requestAccessibilityPermission() {
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
+        AXIsProcessTrustedWithOptions(options as CFDictionary)
 
-    func setupCompleted() {
-        // Close setup window
-        setupWindowController?.close()
-        setupWindowController = nil
-
-        // Hide dock icon - we're a floating window app
-        NSApp.setActivationPolicy(.accessory)
-
-        // End any stale intentions from previous session
-        if IntentionManager.shared.currentIntention != nil {
-            IntentionManager.shared.endIntention(reason: .newIntention)
-        }
-
-        // Setup wake/sleep observers
-        setupSystemObservers()
-
-        // Show floating timer window (always visible)
-        showFloatingTimer()
-
-        // Show intention prompt FIRST, before starting monitoring
-        showIntentionPrompt()
-
-        // Setup accessibility monitoring AFTER showing prompt
-        // Use a delay to ensure the prompt is fully visible first
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            self?.setupAccessibilityMonitor()
+        Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] timer in
+            if self?.hasAccessibilityPermission() == true {
+                timer.invalidate()
+                self?.setupAccessibilityMonitor()
+            }
         }
     }
-
-    func showFloatingTimer() {
-        if floatingTimerController == nil {
-            floatingTimerController = FloatingTimerWindowController()
-        }
-        floatingTimerController?.showWindow(nil)
-    }
-
-    func hideFloatingTimer() {
-        floatingTimerController?.close()
-        floatingTimerController = nil
-    }
-
-    func applicationWillTerminate(_ notification: Notification) {
-        // Cleanup
-        if let observer = wakeObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(observer)
-        }
-        if let observer = loginObserver {
-            DistributedNotificationCenter.default().removeObserver(observer)
-        }
-        if let observer = screenChangeObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
-    }
-
-    // MARK: - Accessibility
 
     private func setupAccessibilityMonitor() {
         accessibilityMonitor = AccessibilityMonitor()
@@ -133,178 +121,179 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - System Observers
 
     private func setupSystemObservers() {
-        // Wake from sleep
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
-            object: nil,
-            queue: .main
+            object: nil, queue: .main
         ) { [weak self] _ in
-            self?.handleSystemWake()
+            self?.handleWake()
         }
 
-        // Screen unlock
-        loginObserver = DistributedNotificationCenter.default().addObserver(
+        unlockObserver = DistributedNotificationCenter.default().addObserver(
             forName: NSNotification.Name("com.apple.screenIsUnlocked"),
-            object: nil,
-            queue: .main
+            object: nil, queue: .main
         ) { [weak self] _ in
-            self?.handleScreenUnlock()
+            self?.handleWake()
         }
 
-        // Screen configuration changes (monitor connected/disconnected)
         screenChangeObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
-            object: nil,
-            queue: .main
+            object: nil, queue: .main
         ) { [weak self] _ in
             self?.handleScreenChange()
         }
     }
 
-    private func handleScreenChange() {
-        // If the intention prompt is showing, recreate windows to cover all screens
-        if !intentionWindowControllers.isEmpty {
-            showIntentionPrompt()
-        }
-        // Same for break-glass windows
-        if !breakGlassWindowControllers.isEmpty {
-            // Re-show with existing parameters isn't straightforward,
-            // but at minimum ensure the existing windows cover their screens
-            for controller in breakGlassWindowControllers {
-                if let window = controller.window, let screen = window.screen {
-                    window.setFrame(screen.frame, display: true)
-                }
-            }
-        }
-    }
-
-    private func handleSystemWake() {
-        // End any current intention when waking from sleep
-        if IntentionManager.shared.currentIntention != nil {
-            IntentionManager.shared.endIntention(reason: .newIntention)
-        }
-        // Show immediately on the primary display, then the screen change
-        // observer will pick up any external displays that appear shortly after.
-        showIntentionPrompt()
-    }
-
-    private func handleScreenUnlock() {
-        // End any current intention when unlocking screen
-        if IntentionManager.shared.currentIntention != nil {
-            IntentionManager.shared.endIntention(reason: .newIntention)
-        }
-        showIntentionPrompt()
-    }
+    // MARK: - Event Handling
 
     private func handleAppFocus(bundleId: String, appName: String) {
-        // Ignore loginwindow - it's the lock screen, not a real app
-        if bundleId == "com.apple.loginwindow" {
-            return
-        }
+        eventLogger.logAppFocus(bundleId: bundleId, appName: appName)
 
-        // Don't check apps while the intention prompt is showing
-        if !intentionWindowControllers.isEmpty {
-            return
-        }
-
-        guard let intention = IntentionManager.shared.currentIntention else { return }
-
-        let filterResult = RuleEngine.shared.checkApp(
-            bundleId: bundleId,
-            appName: appName,
-            intention: intention
-        )
-
-        if !filterResult.allowed {
-            showBreakGlassPrompt(
-                type: .app,
-                identifier: bundleId,
-                displayName: appName,
-                intention: intention.text
-            )
-        } else {
-            // Track this as the last allowed app
-            lastAllowedAppBundleId = bundleId
-
-            DatabaseManager.shared.logAccess(
-                intentionId: intention.id,
-                type: .app,
-                identifier: bundleId,
-                wasAllowed: true,
-                allowedReason: filterResult.reason,
-                wasOverride: false
-            )
+        if let immediate = eventInjector.processEvent(.appFocus(bundleId: bundleId, appName: appName)) {
+            injectIntoPTY(immediate)
         }
     }
 
-    func switchToLastAllowedApp() {
-        // Close break glass first
-        closeBreakGlassPrompt()
+    private func handleURLReport(url: String, title: String, event: String) {
+        eventLogger.logURLChange(url: url, title: title)
 
-        // Try to activate the last allowed app
-        if let bundleId = lastAllowedAppBundleId,
-           let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleId }) {
-            print("DEBUG: Switching back to \(bundleId)")
-            app.activate(options: [.activateIgnoringOtherApps])
-        } else {
-            // Fallback: activate Finder
-            print("DEBUG: No last allowed app, activating Finder")
-            if let finder = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.apple.finder" }) {
-                finder.activate(options: [.activateIgnoringOtherApps])
+        if let immediate = eventInjector.processEvent(.urlChange(url: url, title: title)) {
+            injectIntoPTY(immediate)
+        }
+    }
+
+    private func handleWake() {
+        eventLogger.logWake()
+
+        if let immediate = eventInjector.processEvent(.wake) {
+            injectIntoPTY(immediate)
+        }
+
+        if state != .overlay {
+            showOverlay()
+        }
+
+        if !ptyManager.isRunning {
+            startClaude()
+        }
+    }
+
+    private func handleScreenChange() {
+        if state == .overlay {
+            showOverlay()
+        } else if state == .desktop {
+            showBorder()
+        }
+    }
+
+    private func injectDigest() {
+        if let digest = eventInjector.produceDigest() {
+            injectIntoPTY(digest)
+        }
+    }
+
+    private func injectIntoPTY(_ text: String) {
+        guard ptyManager.isRunning, state == .desktop else { return }
+        ptyManager.write(text)
+    }
+
+    // MARK: - Claude Management
+
+    private func startClaude() {
+        ptyManager.delegate = self
+        let success = ptyManager.spawn()
+
+        if !success {
+            showBreakGlass()
+        }
+    }
+
+    // MARK: - PTYManagerDelegate
+
+    func ptyManager(_ manager: PTYManager, didReceiveOutput data: Data) {
+        guard let text = String(data: data, encoding: .utf8) else { return }
+
+        let signals = signalParser.parse(text)
+        for signal in signals {
+            switch signal {
+            case .arrive:
+                transitionToDesktop()
+            case .engage:
+                showOverlay()
             }
         }
+
+        let cleaned = signalParser.stripSignals(from: text)
+        if !cleaned.isEmpty {
+            terminalWindowController?.terminalView.appendOutput(cleaned)
+        }
     }
 
-    // MARK: - Windows
+    func ptyManagerDidExit(_ manager: PTYManager, status: Int32) {
+        print("Claude process exited with status \(status)")
+        if state == .overlay {
+            showBreakGlass()
+        }
+    }
 
-    func showIntentionPrompt() {
-        closeIntentionWindows()
+    // MARK: - State Transitions
+
+    private func showOverlay() {
+        state = .overlay
+
+        borderControllers.forEach { $0.hide() }
+
+        if terminalWindowController == nil, let screen = NSScreen.main {
+            terminalWindowController = TerminalWindowController(screen: screen)
+            terminalWindowController?.terminalView.onKeyInput = { [weak self] input in
+                self?.ptyManager.write(input)
+            }
+        }
+
+        terminalWindowController?.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+
+        secondaryOverlays.forEach { $0.close() }
+        secondaryOverlays = []
+        for screen in NSScreen.screens where screen != NSScreen.main {
+            let overlay = SecondaryOverlayController(screen: screen)
+            secondaryOverlays.append(overlay)
+        }
+    }
+
+    private func transitionToDesktop() {
+        state = .desktop
+
+        terminalWindowController?.window?.orderOut(nil)
+        secondaryOverlays.forEach { $0.close() }
+        secondaryOverlays = []
+
+        showBorder()
+    }
+
+    private func showBorder() {
+        borderControllers.forEach { $0.hide() }
+        borderControllers = []
 
         for screen in NSScreen.screens {
-            let controller = IntentionWindowController(screen: screen)
-            controller.showWindow(nil)
-            intentionWindowControllers.append(controller)
+            let controller = BorderWindowController(screen: screen)
+            controller.show()
+            borderControllers.append(controller)
         }
-
-        NSApp.activate(ignoringOtherApps: true)
     }
 
-    func closeIntentionWindows() {
-        print("DEBUG: closeIntentionWindows called, count: \(intentionWindowControllers.count)")
-        for controller in intentionWindowControllers {
-            print("DEBUG: Closing window controller")
-            controller.window?.orderOut(nil)
-            controller.close()
+    private func showBreakGlass() {
+        state = .breakGlass
+
+        terminalWindowController?.window?.orderOut(nil)
+        secondaryOverlays.forEach { $0.close() }
+        borderControllers.forEach { $0.hide() }
+
+        if let screen = NSScreen.main {
+            breakGlassController = BreakGlassWindowController(screen: screen, onDismiss: { [weak self] in
+                self?.breakGlassController?.close()
+                self?.breakGlassController = nil
+                self?.state = .desktop
+            })
         }
-        intentionWindowControllers.removeAll()
-        print("DEBUG: Windows closed")
-    }
-
-    func showBreakGlassPrompt(type: AccessType, identifier: String, displayName: String, intention: String) {
-        // Don't show if already showing
-        guard breakGlassWindowControllers.isEmpty else { return }
-
-        // Create fullscreen windows on all screens
-        for screen in NSScreen.screens {
-            let controller = BreakGlassWindowController(
-                type: type,
-                identifier: identifier,
-                displayName: displayName,
-                intention: intention,
-                screen: screen
-            )
-            controller.showWindow(nil)
-            breakGlassWindowControllers.append(controller)
-        }
-
-        NSApp.activate(ignoringOtherApps: true)
-    }
-
-    func closeBreakGlassPrompt() {
-        for controller in breakGlassWindowControllers {
-            controller.window?.orderOut(nil)
-            controller.close()
-        }
-        breakGlassWindowControllers.removeAll()
     }
 }
