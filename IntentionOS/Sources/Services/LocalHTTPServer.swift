@@ -1,14 +1,16 @@
 import Foundation
 import Network
 
-/// Local HTTP server for Chrome extension communication
-/// Listens on localhost:9999
+/// Minimal HTTP server on localhost:9999.
+/// Only purpose: receive URL reports from the Chrome extension.
 class LocalHTTPServer {
     static let shared = LocalHTTPServer()
 
     private var listener: NWListener?
     private let port: UInt16 = 9999
     private let queue = DispatchQueue(label: "com.intention-os.http-server")
+
+    var onURLReport: ((String, String, String) -> Void)? // (url, title, event)
 
     private init() {}
 
@@ -18,14 +20,9 @@ class LocalHTTPServer {
             params.allowLocalEndpointReuse = true
 
             listener = try NWListener(using: params, on: NWEndpoint.Port(rawValue: port)!)
-            listener?.stateUpdateHandler = { [weak self] state in
-                switch state {
-                case .ready:
-                    print("HTTP server listening on port \(self?.port ?? 0)")
-                case .failed(let error):
-                    print("HTTP server failed: \(error)")
-                default:
-                    break
+            listener?.stateUpdateHandler = { state in
+                if case .ready = state {
+                    print("HTTP server listening on port \(self.port)")
                 }
             }
 
@@ -49,7 +46,6 @@ class LocalHTTPServer {
 
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, _, error in
             if let error = error {
-                print("Connection error: \(error)")
                 connection.cancel()
                 return
             }
@@ -64,174 +60,62 @@ class LocalHTTPServer {
     }
 
     private func handleRequest(_ request: String, connection: NWConnection) {
-        // Parse HTTP request
         let lines = request.components(separatedBy: "\r\n")
         guard let requestLine = lines.first else {
-            sendResponse(connection: connection, status: 400, body: ["error": "Invalid request"])
+            sendResponse(connection: connection, status: 400, body: "{\"error\":\"Invalid request\"}")
             return
         }
 
         let parts = requestLine.components(separatedBy: " ")
         guard parts.count >= 2 else {
-            sendResponse(connection: connection, status: 400, body: ["error": "Invalid request line"])
+            sendResponse(connection: connection, status: 400, body: "{\"error\":\"Invalid request\"}")
             return
         }
 
         let method = parts[0]
         let path = parts[1]
 
-        // Parse body for POST requests
-        var body: [String: Any]?
-        if method == "POST", let bodyStart = request.range(of: "\r\n\r\n") {
-            let bodyString = String(request[bodyStart.upperBound...])
-            if let bodyData = bodyString.data(using: .utf8),
-               let json = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any] {
-                body = json
-            }
-        }
-
-        // Route handling
         switch (method, path) {
+        case ("POST", "/report-url"):
+            handleReportURL(request: request, connection: connection)
         case ("GET", "/status"):
-            handleStatus(connection: connection)
-
-        case ("GET", "/intention"):
-            handleGetIntention(connection: connection)
-
-        case ("POST", "/check-url"):
-            handleCheckURL(connection: connection, body: body)
-
-        case ("POST", "/override"):
-            handleOverride(connection: connection, body: body)
-
-        case ("POST", "/end-intention"):
-            handleEndIntention(connection: connection)
-
+            sendResponse(connection: connection, status: 200, body: "{\"status\":\"ok\"}")
         case ("OPTIONS", _):
-            // CORS preflight
             sendCORSResponse(connection: connection)
-
         default:
-            sendResponse(connection: connection, status: 404, body: ["error": "Not found"])
+            sendResponse(connection: connection, status: 404, body: "{\"error\":\"Not found\"}")
         }
     }
 
-    // MARK: - Endpoints
-
-    private func handleStatus(connection: NWConnection) {
-        sendResponse(connection: connection, status: 200, body: [
-            "status": "ok",
-            "version": "1.0.0"
-        ])
-    }
-
-    private func handleGetIntention(connection: NWConnection) {
-        if let intention = IntentionManager.shared.currentIntention {
-            sendResponse(connection: connection, status: 200, body: [
-                "active": true,
-                "text": intention.text,
-                "remaining": intention.remainingFormatted ?? "unlimited",
-                "llmFilteringEnabled": intention.llmFilteringEnabled
-            ])
-        } else {
-            sendResponse(connection: connection, status: 200, body: [
-                "active": false
-            ])
-        }
-    }
-
-    private func handleCheckURL(connection: NWConnection, body: [String: Any]?) {
-        guard let url = body?["url"] as? String else {
-            sendResponse(connection: connection, status: 400, body: ["error": "Missing url"])
+    private func handleReportURL(request: String, connection: NWConnection) {
+        guard let bodyStart = request.range(of: "\r\n\r\n"),
+              let bodyData = String(request[bodyStart.upperBound...]).data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any],
+              let url = json["url"] as? String else {
+            sendResponse(connection: connection, status: 400, body: "{\"error\":\"Missing url\"}")
             return
         }
 
-        let result = IntentionManager.shared.isURLAllowed(url: url)
+        let title = json["title"] as? String ?? ""
+        let event = json["event"] as? String ?? "navigation"
 
-        sendResponse(connection: connection, status: 200, body: [
-            "allowed": result.allowed,
-            "reason": result.reason?.rawValue ?? "blocked",
-            "message": result.message ?? ""
-        ])
+        DispatchQueue.main.async { [weak self] in
+            self?.onURLReport?(url, title, event)
+        }
+
+        sendResponse(connection: connection, status: 200, body: "{\"ok\":true}")
     }
 
-    private func handleEndIntention(connection: NWConnection) {
-        // End the current intention
-        if IntentionManager.shared.currentIntention != nil {
-            IntentionManager.shared.endIntention(reason: .newIntention)
+    private func sendResponse(connection: NWConnection, status: Int, body: String) {
+        let statusText: String
+        switch status {
+        case 200: statusText = "OK"
+        case 400: statusText = "Bad Request"
+        case 404: statusText = "Not Found"
+        default: statusText = "Error"
         }
 
-        // Show the intention prompt on the main thread
-        DispatchQueue.main.async {
-            if let appDelegate = AppDelegate.shared {
-                appDelegate.showIntentionPrompt()
-            }
-        }
-
-        sendResponse(connection: connection, status: 200, body: ["success": true])
-    }
-
-    private func handleOverride(connection: NWConnection, body: [String: Any]?) {
-        guard let url = body?["url"] as? String,
-              let phrase = body?["phrase"] as? String else {
-            sendResponse(connection: connection, status: 400, body: ["error": "Missing url or phrase"])
-            return
-        }
-
-        let correctPhrase = ConfigManager.shared.appConfig.breakGlassPhrase
-
-        if phrase == correctPhrase {
-            // Log the override
-            if let intention = IntentionManager.shared.currentIntention {
-                DatabaseManager.shared.logAccess(
-                    intentionId: intention.id,
-                    type: .url,
-                    identifier: url,
-                    wasAllowed: true,
-                    allowedReason: .override,
-                    wasOverride: true
-                )
-
-                // Check if should learn
-                if let shouldLearn = body?["learn"] as? Bool, shouldLearn {
-                    let pattern = extractPattern(from: intention.text)
-                    DatabaseManager.shared.addLearnedRule(
-                        intentionPattern: pattern,
-                        type: .url,
-                        identifier: extractDomain(from: url),
-                        allowed: true
-                    )
-                }
-            }
-
-            sendResponse(connection: connection, status: 200, body: ["success": true])
-        } else {
-            sendResponse(connection: connection, status: 403, body: ["success": false, "error": "Incorrect phrase"])
-        }
-    }
-
-    // MARK: - Helpers
-
-    private func sendResponse(connection: NWConnection, status: Int, body: [String: Any]) {
-        guard let jsonData = try? JSONSerialization.data(withJSONObject: body),
-              let jsonString = String(data: jsonData, encoding: .utf8) else {
-            connection.cancel()
-            return
-        }
-
-        let statusText = status == 200 ? "OK" : (status == 400 ? "Bad Request" : (status == 403 ? "Forbidden" : "Not Found"))
-
-        let response = """
-        HTTP/1.1 \(status) \(statusText)\r
-        Content-Type: application/json\r
-        Content-Length: \(jsonData.count)\r
-        Access-Control-Allow-Origin: *\r
-        Access-Control-Allow-Methods: GET, POST, OPTIONS\r
-        Access-Control-Allow-Headers: Content-Type\r
-        Connection: close\r
-        \r
-        \(jsonString)
-        """
+        let response = "HTTP/1.1 \(status) \(statusText)\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n\(body)"
 
         connection.send(content: response.data(using: .utf8), completion: .contentProcessed { _ in
             connection.cancel()
@@ -239,40 +123,10 @@ class LocalHTTPServer {
     }
 
     private func sendCORSResponse(connection: NWConnection) {
-        let response = """
-        HTTP/1.1 204 No Content\r
-        Access-Control-Allow-Origin: *\r
-        Access-Control-Allow-Methods: GET, POST, OPTIONS\r
-        Access-Control-Allow-Headers: Content-Type\r
-        Connection: close\r
-        \r
-        """
+        let response = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n"
 
         connection.send(content: response.data(using: .utf8), completion: .contentProcessed { _ in
             connection.cancel()
         })
-    }
-
-    private func extractPattern(from intentionText: String) -> String {
-        let words = intentionText.lowercased()
-            .components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .filter { $0.count > 3 }
-        return words.joined(separator: "|")
-    }
-
-    private func extractDomain(from url: String) -> String {
-        var normalized = url
-        if normalized.hasPrefix("https://") {
-            normalized = String(normalized.dropFirst(8))
-        } else if normalized.hasPrefix("http://") {
-            normalized = String(normalized.dropFirst(7))
-        }
-        if normalized.hasPrefix("www.") {
-            normalized = String(normalized.dropFirst(4))
-        }
-        if let slashIndex = normalized.firstIndex(of: "/") {
-            normalized = String(normalized[..<slashIndex])
-        }
-        return normalized
     }
 }
